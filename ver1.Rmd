@@ -171,6 +171,7 @@ for (s in 1:n_scen) {
 }
 #length(pen);length(t); length(pen_xt[,1]); length(nalive[1,,1])
 
+
 ```
 
 
