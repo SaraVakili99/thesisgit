@@ -1,0 +1,1947 @@
+---
+title: "Frozen"
+output:
+  pdf_document: default
+  html_document: default
+date: "2026-02-27"
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+# install.packages("dplyr")
+# install.packages("tidyr")
+# install.packages("ggplot2")
+
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+#------------------
+```
+
+\subsection*{Plan Setup}
+
+We consider a frozen defined-benefit pension plan with entry age $25$,
+retirement age $65$, and maximum age $100$. At the freeze date the plan
+contains $n_0 = 100$ members at each entry age. Let $x$ denote the age
+at the freeze date and $t$ the time since freeze. Benefits follow a
+final-salary defined benefit formula with annual accrual rate
+$\alpha = 0.02$. Salary at entry age is $\text{salary}_0 = 50{,}000$ and
+grows deterministically at rate $g = 0.03$ per year. Thus the projected
+salary at time $t$ is $$
+S_t = \text{salary}_0 (1+g)^t .
+$$ Let $S_{x,t}$ denote the years of service accumulated by age $x+t$.
+The annual pension at retirement is then
+
+$$
+\text{Pension}_{x,t} = \alpha \, S_{x,t} \, \text{FinalSalary}_{x,t}.
+$$
+
+Future benefit payments are valued using a constant discount rate $r$,
+while survival probabilities are modeled using a Gompertz--Makeham
+mortality law. If $_tp_x$ denotes the probability that a member aged $x$
+survives $t$ years, the present value discount factor is
+
+$$
+v(t) = e^{-rt}.
+$$
+
+These quantities form the basis for calculating plan liabilities, asset
+dynamics, and funding ratios under the frozen pension structure.
+
+```{r}
+set.seed(123455)
+entry_age <- 25          # min age
+ra        <- 65          # retirement age
+max_age   <- 99         # max age
+n0      <- 100           # 100 people per age
+
+t_max  <- max_age - entry_age
+ages   <- entry_age:max_age
+times  <- 0:t_max
+
+t <- 0:t_max
+age_vec <- entry_age + t
+age_vec[age_vec > max_age] <- NA
+#---------------------------------------------
+alpha           <- 0.02   # accrual rate per year
+service_accrual <- 0.02   # (same as alpha for now)
+salary0         <- 50000  # starting salary at entry age
+g_salary        <- 0.03   # annual salary growth
+
+r     <- 0.03             # discount rate
+rf <- 0.02
+AA <- 0.0001              # Gompertz–Makeham 
+BB <- 0.0001
+CC <- 1.089
+
+n_scen <- 20             #number of scenarios
+
+#assets
+##############################
+
+mu <- 0.07              # risky (log-return mean)
+sd <- 0.1            # risky vol (log-return sd)
+w  <- 0.3
+
+EG <- (1 - w) * exp(rf) + w * exp(mu + 0.5 * sd^2)
+(rnew <- log(EG))
+r <- rnew
+#r <- 0.3
+```
+
+##Years of service, Pension for Hard frozen plan and Soft frozen plan
+
+```{r, fig.width=7, fig.height=5}
+
+S1 <- 0:39
+S2 <- rep(40,35)
+S3 <- c(S1,S2)
+length(S3)
+sal <- salary0 * (1+g_salary)^S3
+pen <- alpha * S3 * sal
+length(pen);length(t)
+
+```
+
+```{r, fig.width=7, fig.height=5}
+
+salary_vec <- salary0 * (1 + g_salary)^S3
+salary_vec[is.na(age_vec)] <- NA
+age_xt <- outer(ages, times, "+")
+
+fsal_xt <- salary0 * (1 + g_salary)^(pmin(age_xt, ra) - entry_age)
+
+S_age <- pmin(pmax(ages - entry_age, 0), ra - entry_age)
+S_xt  <- outer(S_age, rep(1, length(times)))
+pen_xt <- alpha * S_xt * fsal_xt
+#length(pen);length(t); length(pen_xt[,1])
+```
+
+```{r, fig.width=7, fig.height=5}
+
+tpx <- function(x, t) {
+  out <- exp(-AA * t - (BB / log(CC)) * (CC^(t + x) - CC^x))
+  out[x + t > max_age] <- 0
+  out
+}
+#---------------------------------------------
+vt <- function(t) {
+  exp(-r*t)
+}
+
+#---------------------------------------------
+adue <- function(x) {
+  t <- 0:(max_age - x)
+  sum(vt(t) * tpx(x, t))
+}
+a65 <- adue(65)
+#---------------------------------------------
+a_due_n <- function(n) {
+  sum(exp(-r * (0:(n-1))))
+}
+#---------------------------------------------
+defa <- function(y) {
+  if (y >= ra) return(0)
+  vt(ra - y) * tpx(y, ra - y) * a65}
+
+```
+
+```{r, fig.width=7, fig.height=5}
+
+nalive <- array(0, dim = c(length(ages), length(times), n_scen),
+                dimnames = list(age = ages, time = times, scen = paste0("scen", 1:n_scen)))
+
+# INITIALs (t=0) based on Gompertz survival
+for (i in seq_along(ages)) {
+  n_initial <- as.integer(n0 * tpx(entry_age, ages[i] - entry_age))  # ← ADD as.integer()
+  nalive[i, 1, ] <- n_initial
+}
+
+# Then evolve forward in time
+for (s in 1:n_scen) {
+  for (i in seq_along(ages)) {
+    for (j in 2:length(times)) {
+      x_curr <- ages[i] + times[j - 1]
+      
+      if (x_curr > max_age) {
+        nalive[i, j, s] <- 0
+      } else {
+        p_surv_1yr <- tpx(x_curr, 1)
+        prev_alive <- as.integer(nalive[i, j - 1, s])  # ← ADD as.integer()
+        
+        if (prev_alive > 0 & !is.na(prev_alive)) {
+          survivors <- rbinom(1, size = prev_alive, prob = p_surv_1yr)
+          nalive[i, j, s] <- survivors
+        } else {
+          nalive[i, j, s] <- 0
+        }
+      }
+    }
+  }
+}
+# ============================================
+# VERIFY: Check for any remaining NAs
+# ============================================
+cat("Total NAs in nalive:", sum(is.na(nalive)), "\n")
+cat("nalive structure looks good!\n")
+
+# Quick check
+print(nalive[c(1, 21, 40, 75), 1:3, 1])
+
+# ============================================
+# PLOT: Initial Population (t=0) by Age
+# ============================================
+
+nalive_t0 <- nalive[, 1, 1]  # Ages at time 0, scenario 1
+ages_plot <- as.numeric(names(nalive_t0))
+
+# Simple line plot
+plot(ages_plot, nalive_t0,
+     type = "l", lwd = 2, col = "steelblue",
+     xlab = "Age", ylab = "Number Alive",
+     main = "Initial Population Structure (Gompertz)")
+
+# Add retirement line
+abline(v = 65, col = "red", lty = 2)
+text(67, max(nalive_t0)*0.9, "Retirement", col = "red")
+
+# Show key stats
+cat("Age 25:", round(nalive_t0[which(ages==25)]), "\n")
+cat("Age 65:", round(nalive_t0[which(ages==65)]), "\n")
+cat("Age 99:", round(nalive_t0[which(ages==97)]), "\n")
+
+
+
+```
+
+```{r, fig.width=7, fig.height=5}
+L_xt <- function(x, t) {
+  
+  if (x < entry_age || x > max_age) {
+    stop("L_xt(): age x must be between entry_age and max_age.")
+  }
+  age_now <- x + t
+  
+  if (age_now > max_age) return(0)
+  
+  if (age_now < ra) {
+    L <- pen[x - entry_age + 1] *
+      vt(ra - age_now) *
+      tpx(age_now, ra - age_now) *
+      adue(ra)
+  } else {
+    L <- pen[x - entry_age + 1] * adue(age_now)
+  }
+  
+  return(L)
+ }
+
+L_mat <- outer(ages, times,
+  Vectorize(function(x, t) L_xt(x, t)))
+
+L_arr <- array(L_mat, dim = dim(nalive))
+
+Liab_arr <- nalive * L_arr
+tlia <- apply(Liab_arr, c(2, 3), sum)
+#rownames(tlia) #times
+#colnames(tlia) #scen
+#length(pen);length(t); length(pen_xt[,1]); length(nalive[1,,1]); length(tlia[,1])
+
+
+```
+
+```{r, fig.width=7, fig.height=5}
+
+L_xtso <- function(x, t){
+  
+  if (x < entry_age || x > max_age) stop("L_xtso(): x outside [entry_age, max_age].")
+  
+  age_now <- x + t
+  if (age_now > max_age) return(0)
+  # pension level at retirement age 65 for this cohort (fixed after that)
+  t_ret <- ra - x
+  if (t_ret < 0) t_ret <- 0
+  if (t_ret > max(times)) t_ret <- max(times)
+  
+  pen_ret <- pen_xt[x - entry_age + 1, t_ret + 1]
+  
+  if (age_now < ra) {
+    return( pen_ret * vt(ra - age_now) * tpx(age_now, ra - age_now) * adue(ra) )
+  } else {
+    return( pen_ret * adue(age_now) )
+  }
+}
+
+######################################################
+
+L_matso <- outer(
+  ages, times,
+  Vectorize(function(x, t) as.numeric(L_xtso(x, t)))
+)
+# replicate across scenarios (numeric array)
+L_arrso <- array(
+  rep(L_matso, n_scen),
+  dim = c(length(ages), length(times), n_scen)
+)
+Liab_arrso <- nalive * L_arrso
+tliaso <- apply(Liab_arrso, c(2, 3), sum)
+
+
+
+# length(pen);length(t); length(pen_xt[,1]); length(nalive[1,,1]); length(tlia[,1]); length(tliaso[,1])
+
+```
+
+```{r, fig.width=7, fig.height=5}
+
+CF <- matrix(0,
+             nrow = length(times),
+             ncol = n_scen,
+             dimnames = list(
+               time = times,
+               scen = paste0("scen", 1:n_scen)
+             ))
+
+for (s in 1:n_scen) {
+  for (j in seq_along(times)) {
+    tj <- times[j]
+    
+    min_start_age <- max(25, 65 - tj)
+    idx <- which(ages >= min_start_age)
+    
+    # CF[t,s] = sum over retired cohorts of (pen * number alive)
+    CF[j, s] <- sum(pen[idx] * nalive[idx, j, s])
+  }
+}
+
+
+# length(pen);length(t); length(pen_xt[,1]); length(nalive[1,,1]); length(tlia[,1]); length(tliaso[,1]); length(CF[,1])
+```
+
+```{r, fig.width=7, fig.height=5}
+CFso <- matrix(0, nrow = length(times), ncol = n_scen,
+               dimnames = list(time = times, scen = paste0("scen", 1:n_scen)))
+
+for (s in 1:n_scen) {
+  for (j in seq_along(times)) {
+    tn <- times[j]
+    
+    min_start_age <- max(entry_age, ra - tn)
+    idx <- which(ages >= min_start_age)
+    
+    pen_ret <- sapply(ages[idx], function(x) {
+      col_ret <- pmax(ra - x, 0) + 1
+      pen_xt[x - entry_age + 1, col_ret]
+    })
+    
+    CFso[j, s] <- sum(pen_ret * nalive[idx, j, s])
+  }
+}
+
+
+
+
+
+
+```
+
+```{r, fig.width=7, fig.height=5}
+
+sY_mat <- matrix(rnorm(t_max * n_scen, mean = mu, sd = sd),
+                 nrow = t_max, ncol = n_scen)
+sR_mat <- exp(sY_mat)
+sG <- (1 - w) * exp(rf) + w * sR_mat #rf
+mean(sG); mean(log(sG)); r
+EG <- (1 - w) * (exp(rf)) + w * exp(mu + 0.5 * sd^2)
+
+```
+
+```{r, fig.width=7, fig.height=5}
+sA <- matrix(NA, nrow = nrow(tlia), ncol = ncol(tlia),
+             dimnames = dimnames(tlia))
+
+sA[1, ] <- tlia[1, ]
+for (tt in 2:length(times)) {
+  sA[tt, ] <- (sA[tt-1, ] - CF[tt-1, ]) * sG[tt-1, ]
+}
+
+
+```
+
+```{r, fig.width=7, fig.height=5}
+sAso <- matrix(NA, nrow = nrow(tliaso), ncol = ncol(tliaso),
+               dimnames = dimnames(tliaso))
+
+sAso[1, ] <- tliaso[1, ]
+
+for (tt in 2:length(times)) {
+  sAso[tt, ] <- (sAso[tt-1, ] - CFso[tt-1, ]) * sG[tt-1, ]
+}
+
+
+
+
+```
+
+```{r, fig.width=7, fig.height=5}
+sFR <- sA / tlia
+sFR[!is.finite(sFR)] <- NA
+sFRr <- round(sFR, 2)
+
+
+```
+
+```{r, fig.width=7, fig.height=5}
+
+sFRso <- sAso / tliaso
+sFRso[!is.finite(sFRso)] <- NA
+sFRrso <- round(sFRso, 2)
+
+length(pen);length(t); length(pen_xt[,1]); length(nalive[1,,1]); length(tlia[,1]); length(tliaso[,1]); length(CF[,1]); length(CFso[,1]); length(sA[,1]); length(sAso[,1])
+```
+
+```{r, fig.width=7, fig.height=5}
+tlia[1,1]*1.05
+```
+
+\newpage
+
+------------------------------------------------------------------------
+
+### Define the main parameters of the captive model
+
+In this step, I define the key parameters used in the captive insurance
+simulation. The model is evaluated over a 10-year horizon, which
+corresponds to the case study deSRibed in the paper but I am going to
+keep 75 year horizon. The initial liability of the pension scheme is
+assumed to be $1.05 \times liability_0 =  4,051$ billion and the scheme
+is initially funded at 105%.
+
+Two solvency thresholds are used to control the sponsor’s actions. If
+the solvency ratio becomes too high, surplus is distributed to the
+sponsor as dividends. If it becomes too low, the sponsor must inject
+capital to restore the solvency ratio to a target level.
+
+Finally, sponsor cash flows are discounted at 8% per year to compute
+their net present value.
+
+```{r}
+th <- 75                # projection horizon (10 years)
+L0 <- tlia[1,1]         # initial liabilities 
+A0 <- 1.05 * L0         # initial assets (105% funded)
+disc <- 0.05            # discount rate used for NPV (8%)
+lower_SR <- 1.25       # lower solvency threshold (capital injection trigger)
+upper_SR <- 1.35       # upper solvency threshold (dividend trigger)
+```
+
+Next we introduced new matrices to track solvency ratios, dividends,
+capital injections, and sponsor cash flows in the captive model.
+
+```{r, fig.width=7, fig.height=5}
+SR_cap <- matrix(NA, nrow = th, ncol = n_scen,dimnames = list(
+                  time = times,
+                  scen = paste0("scen", 1:n_scen)))
+cap_inj <- matrix(0,  nrow = th, ncol = n_scen,dimnames = list(
+                  time = times,
+                  scen = paste0("scen", 1:n_scen)))
+div_cap <- matrix(0,  nrow = th, ncol = n_scen,dimnames = list(
+                  time = times,
+                  scen = paste0("scen", 1:n_scen)))
+scf_cap  <- matrix(0,  nrow = th, ncol = n_scen,dimnames = list(
+                  time = times,
+                  scen = paste0("scen", 1:n_scen)))
+sA_cap <- matrix(NA, nrow = th, ncol = n_scen,dimnames = list(
+                  time = times,
+                  scen = paste0("scen", 1:n_scen)))
+
+```
+
+### Compute the solvency ratio
+
+In this step, I calculate the solvency ratio for each year and each
+scenario. For this first simplified captive model, I use the ratio of
+assets to liabilities as a proxy for the solvency capital ratio. This
+lets me identify when the captive is above the upper threshold and can
+distribute surplus, or below the lower threshold and needs capital
+support from the sponsor.
+
+The solvency ratio is defined as $SR_t = \frac{A_t}{L_t}$ - If SR_cap is
+high, the captive may be able to pay dividends. - If SR_cap is low, the
+sponsor may need to inject capital.
+
+### Initial Assets
+
+Assuming an initial funding ratio of 105%, the initial assets are
+
+$$
+A_0 = 1.05 \times L_0
+$$
+
+### Apply the captive decision rules
+
+In this step, I apply the simple rule-based framework described in the
+case study. At the end of each year, the solvency ratio is checked.
+
+-   If the solvency ratio is above 135%, the excess surplus is
+    distributed to the sponsor as a dividend.
+
+-   If the solvency ratio is below 125%, the sponsor injects enough
+    capital to restore the solvency ratio to 125%.
+
+-   Otherwise, no action is taken.(i.e. between 125% and 135%)
+
+### Dividend Rule (Surplus Extraction)
+
+If the solvency ratio exceeds 1.35, the sponsor extracts the surplus
+above this level:
+
+$$
+D_t =
+\begin{cases}
+A_t - 1.35L_t, & \text{if } SR_t > 1.35 \\
+0, & \text{otherwise}
+\end{cases}
+$$
+
+### Capital Injection Rule
+
+If the solvency ratio falls below 1.25, the sponsor injects capital to
+restore the funding level to 125%:
+
+$$
+C_t =
+\begin{cases}
+1.25L_t - A_t, & \text{if } SR_t < 1.25 \\
+0, & \text{otherwise}
+\end{cases}
+$$
+
+### Sponsor Cashflow
+
+The sponsor cashflow in year $t$ is defined as
+
+$$
+SCF_t = D_t - C_t
+$$
+
+### Captive Asset Evolution
+
+Using the portfolio return $sG_t$, the asset dynamics are
+
+$$
+A_{t+1} =( A_t + C_t - D_t )\times sG_t 
+$$
+
+------------------------------------------------------------------------
+
+### Compute the NPV of sponsor cashflows
+
+In this step, I calculate the net present value of the sponsor’s cash
+flows over the 75-year horizon. the sponsor cash flows are discounted at
+8% per year. The present value of the sponsor cash flow in year $t$ is
+therefore
+
+$$
+PV(CF_t) = SCF_t e^{-0.08t}
+$$
+
+and the total net present value is
+
+$$
+NPV = \sum_{t=1}^{75} SCF_t e^{-0.08t}.
+$$
+
+```{r}
+th <- 75
+sA_cap[1, ] <- 1.25 * L0
+
+for (t in 1:(th - 1)) {
+  
+  L_t <- tlia[t, ]
+  A_t <- sA_cap[t, ]
+  
+  small_L <- is.na(L_t) | (L_t <= 1e-6)
+  
+  SR_cap[t, ] <- ifelse(small_L, NA, A_t / L_t)
+  
+  div_cap[t, ] <- ifelse(small_L, 0,
+                         ifelse(A_t > upper_SR * L_t,
+                                A_t - upper_SR * L_t, 0))
+  
+  cap_inj[t, ] <- ifelse(small_L, 0,
+                         ifelse(A_t < lower_SR * L_t,
+                                lower_SR * L_t - A_t, 0))
+  
+  scf_cap[t, ] <- div_cap[t, ] - cap_inj[t, ]
+  
+  A_adj <- A_t + cap_inj[t, ] - div_cap[t, ]
+  
+  sA_cap[t + 1, ] <- (A_adj - CF[t, ])* sG[t, ]
+}
+SR_cap[!is.finite(SR_cap)] <- NA
+SR_cap[abs(SR_cap) > 10] <- NA
+
+
+# tail(SR_cap,8)
+# tail(scf_cap)
+# tail(cap_inj)
+# tail(div_cap)
+# SR_cap[73,3]
+
+disc_vec <- exp(-disc * (1:th))
+npv_cap <- colSums(scf_cap * disc_vec, na.rm = TRUE);npv_cap
+inj_t0 <- 1.25 * L0 - A0
+npv_cap <- npv_cap - inj_t0 ; npv_cap
+```
+
+```{r, fig.width=7, fig.height=5}
+dim(sA_cap); dim(SR_cap); dim(div_cap);dim(cap_inj)
+# sA_cap[1:5, 1:3]
+# SR_cap[1:5, 1:3]
+# div_cap[1:5, 1:3]
+# cap_inj[1:5, 1:3]
+```
+
+```{r, fig.width=7, fig.height=5}
+ss <- 1
+plot(sA_cap[,ss], type="l",
+     main=paste0("Captive assets - scenario ", ss),
+     ylab="Assets",
+     xlab="Year")
+```
+
+```{r, fig.width=7, fig.height=5}
+#dim(sA_cap)
+tt <- as.numeric(rownames(tlia))  # time since freeze
+
+matplot(tt, sA_cap/1e6, type="l", lty=1, lwd=2, 
+        #ylim = c(0,2),
+        #xlim = c(60,75),
+        xlab="Time since freeze (years)",
+        ylab="Captive assets (in millions)",
+        main="Captive assets: Hard Frozen plan (all scenarios)")
+
+# for(i in 1:ncol(sA_cap)){
+#   lines(tt, CFso[,i]/1e6, col=i, lwd=2)
+# }
+legend("topright", legend=colnames(sA_cap),
+       col=1:ncol(sA_cap), lty=1, cex=0.7, bty="n")
+abline(h = mean(sA_cap[1, ]) / 1e6, col="red", lty=2)
+
+```
+
+```{r, fig.width=7, fig.height=5}
+matplot(tt, SR_cap, type="l", lty=1, lwd=2, 
+        #ylim = c(0,2),
+        #xlim = c(0,65),
+        xlab="Time since freeze (years)",
+        ylab="solvency ratio",
+        main="solvency ratio: Hard Frozen plan (all scenarios)")
+
+legend("topleft", legend=colnames(SR_cap),
+       col=1:ncol(SR_cap), lty=1, cex=0.7, bty="n")
+abline(h = mean(SR_cap[1, ]), col="red", lty=2)
+abline(h = 1.25, col="red", lty=2)
+abline(h = 1.35, col="red", lty=2)
+
+#tail(SR_cap)
+```
+
+```{r, fig.width=7, fig.height=5}
+
+matplot(tt, scf_cap/1e6, type="l", lty=1, lwd=2, 
+        ylim = c(-300,300),
+        #xlim = c(1,73),
+        xlab="Time since freeze (years)",
+        ylab="cash flows (in millions)",
+        main="cash flows: Hard Frozen plan (all scenarios)")
+
+legend("topright", legend=colnames(SR_cap),
+       col=1:ncol(SR_cap), lty=1, cex=0.7, bty="n")
+abline(h = mean(SR_cap[1, ]), col="red", lty=2)
+
+#tail(scf_cap)
+```
+
+```{r, fig.width=7, fig.height=5}
+
+```
+
+Use a Vermont single-parent captive.
+
+------------------------------------------------------------------------
+
+
+
+------------------------------------------------------------------------
+
+#### Rule 1 — The Captive Gets a 10% Discount on Liabilities
+
+In the MSK transaction, the annuity premium paid through the captive was
+approximately **10% lower** than what a commercial insurer would have
+charged for the same liabilities. The DOL filing estimated this saving
+at around **\$126 million** on a plan with roughly \$1.3 billion in
+assets (DOL, 2025; Mercer, 2025).
+
+
+
+Concretely, this means:
+
+$$L_t^{\text{captive}} = (1 - \delta) \times L_t$$
+
+where $\delta = 0.10$ is the pricing discount. So the captive only needs
+to hold 90 cents of assets for every dollar of liability, compared to a
+full dollar in the run-on case. I apply this discount to the liabilities
+that the captive is responsible for throughout the projection.
+
+```{r}
+# =========================================================
+# Rule 1: 10% annuity pricing discount for captive
+# Source: DOL Federal Register, January 15 2025 (MSK PTE)
+#         Mercer "Captive Thinking" (2025)
+
+
+delta <- 0.10                        # 10% captive pricing discount
+tlia_cap <- tlia * (1 - delta)       # effective liabilities for the captive
+```
+
+To see what this means in practice, I also compute how much cheaper the
+captive liabilities are compared to the full run-on liabilities at time
+zero:
+
+```{r}
+savings_t0 <- tlia[1, 1] - tlia_cap[1, 1]
+cat("Liability saving at t=0 from captive discount: $",
+    round(savings_t0 / 1e6, 1), "million\n")
+cat("Full liability at t=0:    $", round(tlia[1, 1] / 1e6, 1), "million\n")
+cat("Captive liability at t=0: $", round(tlia_cap[1, 1] / 1e6, 1), "million\n")
+```
+
+------------------------------------------------------------------------
+
+#### Rule 2 — Half the Savings Go to Plan Participants (DOL Requirement)
+
+
+
+The total saving from the captive discount is:
+
+$$
+\text{Total saving}_t = \delta \times L_t
+$$
+
+This saving is split equally between the sponsor and participants:
+
+$$
+\text{Sponsor net saving}_t = 0.50 \times \delta \times L_t
+$$
+
+$$
+\text{Participant benefit increase}_t = 0.50 \times \delta \times L_t
+$$
+
+So the annuity cost the captive actually pays to the fronting insurer
+is:
+
+$$
+\text{Captive annuity cost}_t = (1 - \delta) \times L_t
+$$
+
+And the sponsor's \textit{effective} cost --- that is, the annuity cost
+minus the net saving they keep --- is:
+
+$$
+\text{Sponsor effective cost}_t = (1-\delta) \times L_t + 0.50 \times \delta \times L_t = \left(1 - 0.50\,\delta\right) \times L_t$$
+
+In other words, the captive annuity costs 90 cents per dollar of
+liability, but since the sponsor gives away 5 cents of that saving to
+participants, the sponsor's true net cost is 95 cents per dollar --- not
+90 cents.
+
+```{r}
+# =========================================================
+# Rule 2: 50% of savings must go to plan participants
+# Source: DOL Federal Register, January 15 2025 (MSK PTE)
+#         ERISA Section 406 / PTE conditions
+# =========================================================
+# The DOL requires that at least half the cost saving from
+# using a captive is returned to plan members as a benefit increase.
+# In the MSK case this was a 5.55% permanent pension increase
+# worth ~$66 million.
+
+participant_share <- 0.50            # 50% to participants (DOL rule)
+sponsor_share     <- 1 - participant_share   # 50% to sponsor
+
+# Sponsor only benefits from half the discount
+# Effective liability reduction for the SPONSOR is therefore:
+sponsor_saving_rate <- sponsor_share * delta    # = 0.05
+
+# Adjusted captive liabilities (from the sponsor's perspective)
+tlia_cap_adj <- tlia * (1 - sponsor_saving_rate)
+
+# Participant benefit increase (in dollar terms at t=0)
+participant_benefit <- participant_share * delta * tlia[1, 1]
+cat("Savings allocated to participants at t=0: $",
+    round(participant_benefit / 1e6, 1), "million\n")
+cat("Savings kept by sponsor at t=0:           $",
+    round(sponsor_share * delta * tlia[1, 1] / 1e6, 1), "million\n")
+cat("Adjusted captive liability (sponsor view): $",
+    round(tlia_cap_adj[1, 1] / 1e6, 1), "million\n")
+```
+
+Now I use `tlia_cap_adj` instead of `tlia` when computing the captive
+solvency ratio and NPV. This makes the captive comparison realistic —
+the sponsor's cash flows in the captive scenario reflect the actual net
+benefit after sharing savings with participants.
+
+> **Note:** In the original captive model above (before adding these
+> rules), the captive used the same full liabilities as the run-on
+> strategy. That was a simplification. With these two rules in place,
+> the captive is cheaper to run but the sponsor only keeps half the
+> saving, which is much closer to what actually happened in the MSK
+> transaction.
+
+------------------------------------------------------------------------
+
+```{r, fig.width=7, fig.height=5}
+## =========================================================
+## Run-On Strategy
+## =========================================================
+## In the run-on strategy, the sponsor does NOT buy out or
+## use a captive. The scheme simply continues paying benefits
+## while assets grow with investment returns.
+##
+## The sponsor only interacts with the scheme in two ways:
+##   1. If the scheme becomes underfunded (FR < lower_SR),
+##      the sponsor injects capital to restore FR to lower_SR.
+##   2. If the scheme is overfunded (FR > upper_SR),
+##      the surplus above upper_SR is returned to the sponsor.
+##
+## This is exactly the same rule structure as the captive,
+## but WITHOUT the captive wrapper — the scheme stays as a
+## pension scheme throughout its life.
+##
+## Key difference from captive:
+##   - Captive: trustees do a bulk annuity with a fronting
+##     insurer, liabilities move to the captive cell.
+##   - Run-on: trustees keep running the scheme directly,
+##     liabilities remain in the pension scheme.
+##
+## We use the HARD FROZEN plan liabilities (tlia) and
+## cash flows (CF) — same as the captive section.
+## =========================================================
+
+## --- Parameters (reuse from captive section) -------------
+## L0, A0, lower_SR, upper_SR, disc already defined above
+## We also reuse: tlia, CF, sG, n_scen, times, tt
+times
+th       <- 75          # projection horizon (years)
+L0_ron   <- tlia[1, 1]  # initial liabilities (same as captive)
+A0_ron   <- 1.05 * L0_ron   # start 105% funded (same as captive)
+lower_SR_ron <- 1.00
+upper_SR_ron <- 1.05
+## --- Storage matrices ------------------------------------
+SR_ron   <- matrix(NA, nrow = th, ncol = n_scen,
+                   dimnames = list(time = times,
+                                   scen = paste0("scen", 1:n_scen)))
+
+cap_inj_ron <- matrix(0, nrow = th, ncol = n_scen,
+                      dimnames = list(time = times,
+                                      scen = paste0("scen", 1:n_scen)))
+
+div_ron     <- matrix(0, nrow = th, ncol = n_scen,
+                      dimnames = list(time = times,
+                                      scen = paste0("scen", 1:n_scen)))
+
+scf_ron     <- matrix(0, nrow = th, ncol = n_scen,
+                      dimnames = list(time = times,
+                                      scen = paste0("scen", 1:n_scen)))
+
+sA_ron      <- matrix(NA, nrow = th, ncol = n_scen,
+                      dimnames = list(time = times,
+                                      scen = paste0("scen", 1:n_scen)))
+
+## --- Initial assets --------------------------------------
+sA_ron[1, ] <- A0_ron
+
+
+## --- Run-on loop ----------
+## At each year t:
+##   1. Compute solvency ratio SR = A_t / L_t
+##   2. If SR > upper_SR: extract surplus (dividend to sponsor)
+##   3. If SR < lower_SR: sponsor injects capital
+##   4. Pay benefit cash flows CF[t]
+##   5. Grow remaining assets by sG[t]
+
+for (t in 1:(th - 1)) {
+  
+  L_t <- tlia[t, ]
+  A_t <- sA_ron[t, ]
+  
+  small_L <- is.na(L_t) | (L_t <= 1e-6)
+  
+  # sr
+  SR_ron[t, ] <- ifelse(small_L, NA, A_t / L_t)
+  
+  # surplus extraction: return excess above upper_SR to sponsor
+  div_ron[t, ] <- ifelse(small_L, 0, ifelse(A_t > upper_SR_ron * L_t,
+                                A_t - upper_SR_ron * L_t, 0))
+  
+  # capital injection: restore to lower_SR if underfunded
+  cap_inj_ron[t, ] <- ifelse(small_L, 0,
+                             ifelse(A_t < lower_SR_ron * L_t,
+                                    lower_SR_ron * L_t - A_t, 0))
+  
+  # sponsor net cash flow: positive = money received, negative = money paid
+  scf_ron[t, ] <- div_ron[t, ] - cap_inj_ron[t, ]
+  
+  # adjust assets after sponsor action
+  A_adj <- A_t + cap_inj_ron[t, ] - div_ron[t, ]
+  
+  # pay benefits and grow assets
+  sA_ron[t + 1, ] <- (A_adj - CF[t, ]) * sG[t, ]
+}
+
+SR_ron[!is.finite(SR_ron)] <- NA
+SR_ron[abs(SR_ron) > 10]   <- NA
+
+## --- NPV of sponsor cash flows ------------------  ---------
+## Discount sponsor cash flows at 8% per year
+## Positive SCF = sponsor receives money (surplus)
+## Negative SCF = sponsor pays money (capital injection)
+
+disc_vec   <- exp(-disc * (1:th))
+npv_ron    <- colSums(scf_ron * disc_vec, na.rm = TRUE)
+
+#NPV of sponsor cash flows - Run-On
+print(round(npv_ron))
+
+#nNPV of sponsor cash flows - Captive
+print(round(npv_cap))
+
+#Difference (Run-On minus Captive)
+print(round(npv_ron - npv_cap))
+
+## =================================
+## Plots
+## =========================================================
+
+
+tt_plot <- as.numeric(rownames(tlia))
+
+## --- 1. Assets: Run-on vs Captive (scenario 1) ----------
+par(mfrow = c(1, 1))
+
+plot(tt_plot, sA_ron[, 4] / 1e6, type = "l", lwd = 2, col = "steelblue",
+     #ylim = range(c(sA_ron[, 1], sA_cap[, 1]) / 1e6, na.rm = TRUE),
+     xlab = "Time since freeze (years)",
+     ylab = "Assets (millions)",
+     main = "Assets: Run-On vs Captive (Scenario 1)")
+lines(tt_plot, sA_cap[, 1] / 1e6, lwd = 2, col = "darkorange", lty = 2)
+abline(h = 0, col = "red", lty = 2)
+legend("topright",
+       legend = c("Run-On", "Captive"),
+       col    = c("steelblue", "darkorange"),
+       lty    = c(1, 2), lwd = 2, bty = "n")
+
+
+
+
+## --- 2. Solvency Ratio: Run-on (all scenarios) ----------
+matplot(tt_plot, SR_ron, type = "l", lty = 1, lwd = 2,
+        ylim  = c(0, 4),
+        xlab  = "Time since freeze (years)",
+        ylab  = "Solvency Ratio",
+        main  = "Solvency Ratio: Run-On (all scenarios)")
+abline(h = 1, col = "red",  lty = 2)
+abline(h = 1.05, col = "blue", lty = 2)
+legend("topright",
+       legend = c(colnames(SR_ron),
+                  paste0("Lower threshold (", lower_SR, ")"),
+                  paste0("Upper threshold (", upper_SR, ")")),
+       col    = c(1:n_scen, "red", "blue"),
+       lty    = c(rep(1, n_scen), 2, 2),
+       cex    = 0.7, bty = "n")
+
+
+## --- 3. Sponsor Cash Flows: Run-on vs Captive -----------
+matplot(tt_plot, scf_ron / 1e6, type = "l", lty = 1, lwd = 2, ,
+        ylim  = c(-1000, 1000),
+        xlab  = "Time since freeze (years)",
+        ylab  = "Sponsor Cash Flow (millions)",
+        main  = "Sponsor Cash Flows: Run-On (all scenarios)")
+abline(h = 0, col = "red", lty = 2)
+legend("topright", legend=colnames(scf_ron),
+       col=1:ncol(scf_ron), lty=1, cex=0.7, bty="n")
+
+
+
+
+
+matplot(tt_plot, scf_ron / 1e6, type = "l", lty = 1, lwd = 2, col = "gray70",
+        ylim  = c(-1000, 1000),
+        xlab  = "Time since freeze (years)",
+        ylab  = "Sponsor Cash Flow (millions)",
+        main  = "Sponsor Cash Flows: Run-On vs Captive (all scenarios)")
+matlines(tt_plot, scf_cap / 1e6, lty = 2, lwd = 2)
+abline(h = 0, col = "red", lty = 2)
+legend("topright",
+       legend = c("Run-On", "Captive"),
+       col    = c("gray70", "black"),
+       lty    = c(1, 2), lwd = 2, bty = "n")
+
+## --- 4. NPV Comparison: Bar chart -----------------------
+npv_compare <- rbind(
+  RunOn   = npv_ron / 1e6,
+  Captive = npv_cap / 1e6
+)
+
+barplot(npv_compare, #[,c(4,5,7)]
+        beside  = TRUE,
+        col     = c("steelblue", "darkorange"),
+        names.arg = paste0("s", 1:n_scen),
+        xlab    = "Scenario",
+        ylab    = "NPV (millions)",
+        main    = "NPV of Sponsor Cash Flows: Run-On vs Captive",
+        legend.text = c("Run-On", "Captive"),
+        args.legend = list(bty = "n"))
+abline(h = 0, col = "red", lty = 2)
+
+
+
+## --- 5. Summary table ------------------------------------
+summary_npv <- data.frame(
+  Strategy = c("Run-On", "Captive"),
+  Mean_NPV_M  = c(mean(npv_ron) / 1e6, mean(npv_cap) / 1e6),
+  Min_NPV_M   = c(min(npv_ron)  / 1e6, min(npv_cap)  / 1e6),
+  Max_NPV_M   = c(max(npv_ron)  / 1e6, max(npv_cap)  / 1e6)
+)
+#print(round(summary_npv, 1))
+
+npv_cap
+npv_ron
+```
+
+```{r, fig.width=7, fig.height=5}
+
+
+matplot(1:nrow(sG), sG[, c(18, 9)], type = "l", lty = 1, lwd = 2,
+        col = c("orange", "blue"),
+        xlab = "Time (years)",
+        ylab = "Return (sG)",
+        main = "Investment Returns: Scenario 18 vs Scenario 9")
+abline(h = 1, col = "red", lty = 2)
+abline(h = mean(sG[, 18]), col = "orange", lty = 2)
+abline(h = mean(sG[, 9]), col = "blue", lty = 2)
+legend("topright", legend = c("scen18", "scen9"),
+       col = c("orange", "blue"), lty = 1, cex = 0.7, bty = "n")
+
+
+
+# matplot(1:nrow(sG), sG[, c(4, 7)], type = "l", lty = 1, lwd = 2,
+#         col = c("pink2", "purple"),
+#         xlab = "Time (years)",
+#         ylab = "Return (sG)",
+#         main = "Investment Returns: Scenario 4 vs Scenario 7")
+# abline(h = 1, col = "red", lty = 2)
+# abline(h = mean(sG[, 4]), col = "pink2", lty = 2)
+# abline(h = mean(sG[, 7]), col = "purple", lty = 2)
+# legend("topright", legend = c("scen4", "scen7"),
+#        col = c("pink2", "purple"), lty = 1, cex = 0.7, bty = "n")
+# 
+# 
+# 
+# matplot(1:nrow(sG), sG[, c(18, 6)], type = "l", lty = 1, lwd = 2,
+#         col = c("orange", "brown"),
+#         xlab = "Time (years)",
+#         ylab = "Return (sG)",
+#         main = "Investment Returns: Scenario 18 vs Scenario 6")
+# abline(h = 1, col = "red", lty = 2)
+# abline(h = mean(sG[, 18]), col = "orange", lty = 2)
+# abline(h = mean(sG[, 6]), col = "brown", lty = 2)
+# legend("topright", legend = c("scen18", "scen6"),
+#        col = c("orange", "brown"), lty = 1, cex = 0.7, bty = "n")
+
+
+
+avg_returns <- colMeans(sG)
+
+plot(avg_returns, 
+     type = "p", pch = 19, col = "steelblue", cex = 1.5,
+     ylim = c(1.02, 1.05),
+     xlab = "Scenario",
+     ylab = "Average Return",
+     main = "Average Investment Returns per Scenario",
+     xaxt = "n")
+axis(1, at = 1:ncol(sG), labels = paste0("s", 1:ncol(sG)))
+abline(h = mean(avg_returns), col = "red", lty = 2)
+  
+  
+diff_npv <- npv_cap - npv_ron
+
+plot(diff_npv / 1e6, 
+     type = "p", pch = 19, col = ifelse(diff_npv > 0, "steelblue", "red"), cex = 1.5,
+     xlab = "Scenario",
+     ylab = "NPV Difference (millions)",
+     main = "Captive minus Run-On NPV per Scenario",
+     xaxt = "n")
+axis(1, at = 1:length(diff_npv), labels = paste0("s", 1:length(diff_npv)))
+abline(h = 0, col = "red", lty = 2) 
+  
+```
+
+\section*{Utility Function for a Defined Benefit (DB) Fund}
+
+The reference point is a funding ratio of $1.00$ (fully funded).
+
+Using the parameters from Blake et al. (2013), the utility function is:
+
+$$
+U =
+\begin{cases}
+\left(\dfrac{FR_t}{1.00}\right)^{0.44} - 1, & \text{if } FR_t \geq 1 \quad (\text{surplus}) \\[10pt]
+4.5\left[\left(\dfrac{FR_t}{1.00}\right)^{0.88} - 1\right], & \text{if } FR_t < 1 \quad (\text{deficit})
+\end{cases} $$
+
+\subsection*{Interpretation}
+
+\begin{itemize}
+\item If the funding ratio is above $100\%$, the utility is positive but relatively small (gains matter less).
+\item If the funding ratio is below $100\%$, the utility is negative and penalised $4.5$ times more severely.
+\item A surplus of $10\%$ gives utility $\approx +0.044$.
+\item A deficit of $10\%$ gives utility $\approx -0.45$, which is about ten times worse.
+\end{itemize}
+
+The funding ratio is evaluated at Year 3, rather than using a long-term
+net present value (NPV). This reflects the assumption that the sponsor
+can tolerate short-term deficits but not those that persist beyond three
+years.
+
+\begin{table}[h!]
+\centering
+\caption{Optimal Equity Weight vs Initial Funding Ratio (Exhibit 3, p. 57)}
+\begin{tabular}{|c|c|c|}
+\hline
+\textbf{Initial Funding Ratio} & \textbf{Description} & \textbf{Optimal Equity Weight} \\
+\hline
+70\%  & Deep deficit        & 100\% \\
+90\%  & Near funded         & 52\%  \\
+100\% & Fully funded        & 16\%  \\
+120\% & Surplus             & 51\%  \\
+140\% & Large surplus       & 83\%  \\
+\hline
+\end{tabular}
+\end{table}
+
+```{r}
+# Utility-Based Evaluation: Captive vs Run-On
+# Source: Warren (2019), Exhibit 3, p.57
+#         Blake et al. (2013) parameters
+# =========================================================
+# Reference point: FR = 1.00 (fully funded)
+# Surplus (FR > 1): small positive utility
+# Deficit (FR < 1): heavy penalty (4.5x harder)
+
+utility_db <- function(FR,
+                       alpha_gain = 0.44,   # curvature on surplus
+                       alpha_loss = 0.88,   # curvature on deficit
+                       lambda     = 4.5) {  # penalty on deficit
+  ifelse(FR >= 1,
+    (FR)^alpha_gain - 1,
+   -lambda * ((FR)^alpha_loss - 1))
+}
+
+# ---- Year 3 ------------------------------------------
+FR_cap_yr3 <- SR_cap["3", ]
+FR_ron_yr3 <- SR_ron["3", ]
+
+EU_cap_yr3 <- mean(utility_db(FR_cap_yr3), na.rm = TRUE)
+EU_ron_yr3 <- mean(utility_db(FR_ron_yr3), na.rm = TRUE)
+
+# ---- Year 10 -----------------------------------------
+FR_cap_yr10 <- SR_cap["10", ]
+FR_ron_yr10 <- SR_ron["10", ]
+
+EU_cap_yr10 <- mean(utility_db(FR_cap_yr10), na.rm = TRUE)
+EU_ron_yr10 <- mean(utility_db(FR_ron_yr10), na.rm = TRUE)
+
+# ---- Year 40 -----------------------------------------
+FR_cap_yr40 <- SR_cap["40", ]
+FR_ron_yr40 <- SR_ron["40", ]
+
+EU_cap_yr40 <- mean(utility_db(FR_cap_yr40), na.rm = TRUE)
+EU_ron_yr40 <- mean(utility_db(FR_ron_yr40), na.rm = TRUE)
+
+# ---- Average across ALL years ------------------------
+# For each scenario: average utility over all 75 years
+# Then average across scenarios
+EU_cap_avg <- mean(apply(SR_cap, 2,
+                   function(x) mean(utility_db(x), na.rm = TRUE)),
+                   na.rm = TRUE)
+
+EU_ron_avg <- mean(apply(SR_ron, 2,
+                   function(x) mean(utility_db(x), na.rm = TRUE)),
+                   na.rm = TRUE)
+
+# ---- Summary Table -----------------------------------
+results_eu <- data.frame(
+  Horizon    = c("Year 3", "Year 10", "Year 40", "Average (all years)"),
+  EU_Captive = round(c(EU_cap_yr3, EU_cap_yr10,
+                        EU_cap_yr40, EU_cap_avg), 4),
+  EU_RunOn   = round(c(EU_ron_yr3, EU_ron_yr10,
+                        EU_ron_yr40, EU_ron_avg), 4),
+  Winner     = ifelse(
+               c(EU_cap_yr3, EU_cap_yr10,
+                 EU_cap_yr40, EU_cap_avg) >
+               c(EU_ron_yr3, EU_ron_yr10,
+                 EU_ron_yr40, EU_ron_avg),
+               "Captive", "Run-On")
+)
+
+print(results_eu)
+
+
+
+```
+
+
+<!-- \begin{table}[h!] -->
+
+<!-- \centering -->
+
+<!-- \caption{Pension Captive Decision Rules: Sources, Extraction, and Implementation Status} -->
+
+<!-- \label{tab:sources_matrix} -->
+
+<!-- \small -->
+
+<!-- \begin{tabularx}{\textwidth}{|p{2.5cm}|p{2cm}|X|p{1.8cm}|} -->
+
+<!-- \hline -->
+
+<!-- \textbf{Source} & \textbf{Type} & \textbf{Extracted Rules / Formulas} & \textbf{Status} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{\textit{\textbf{1. Mercer: Pension Captive Decision Framework}}} \\ -->
+
+<!-- \multicolumn{4}{|l|}{Link: \url{https://www.mercer.com/en/insights/captive-thinking}} \\ -->
+
+<!-- \hline -->
+
+<!-- Mercer (2025) & Industry Case Study &  -->
+
+<!-- \textbf{Rule 1: Funding Status Check} - Funding Ratio $\geq 100\%$ \newline -->
+
+<!-- \textbf{Rule 2: Surplus Recovery} - Recoverable Surplus $> 0$ \newline   -->
+
+<!-- \textbf{Rule 3: Cost-Benefit Ratio} - Captive Benefit $/$ Liabilities $> 1.5$ &  -->
+
+<!-- \textbf{ IMPLEMENTED} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{Why: Core decision framework used by actuaries. Why Implemented: Essential for the "ESTABLISH CAPTIVE" decision. Code: fastrun\_Mar.R lines 915--1017} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{\textit{\textbf{2. Milliman: Tax Deduction Timing Benefit}}} \\ -->
+
+<!-- \multicolumn{4}{|l|}{Link: \url{https://www.milliman.com/en/insight/cash-flow-approach-to-captive-insurance}} \\ -->
+
+<!-- \hline -->
+
+<!-- Milliman & Industry Actuarial &  -->
+
+<!-- \textbf{Tax Deduction Timing Benefit Formula:} \newline -->
+
+<!-- $$\text{Tax Benefit} = \text{Tax Rate} \times \text{Reserve} \times \text{Time Value Factor}$$ -->
+
+<!-- \textit{Where: Tax Rate = 21\%, Discount Factor = 8\% annual} &  -->
+
+<!-- \textbf{ IMPLEMENTED} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{Why: Single largest financial advantage of captive approach (\$3,795.3M). Why Implemented: Drives the economic decision; calculated using present value of tax deductions. Code: fastrun\_Mar.R lines 859--902} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{\textit{\textbf{3. EIOPA Solvency II: Capital Adequacy Standard}}} \\ -->
+
+<!-- \multicolumn{4}{|l|}{Link: \url{https://www.eiopa.europa.eu/rulebook/solvency-ii-single-rulebook/article-2493_en}} \\ -->
+
+<!-- \hline -->
+
+<!-- EIOPA & Regulatory (EU) &  -->
+
+<!-- \textbf{Capital Adequacy Ratio Check:} $\text{Own Funds} / \text{SCR} \geq 1.25$ \newline -->
+
+<!-- \textbf{Simplified SCR Thresholds:} 1.25 (minimum), 1.35 (comfortable) &  -->
+
+<!-- \textbf{ PARTIAL} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{Why: Ensures regulatory compliance for captive insurance entities. Why Partial: Currently using simplified 1.25/1.35 thresholds; full SCR formula (with Sigma matrix) not yet implemented. Next Step: Implement full formula when detailed underwriting data available. Code: fastrun\_Mar.R lines 785--786} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{\textit{\textbf{4. IAS 19 / ASC 715: Pension Accounting Standards}}} \\ -->
+
+<!-- \multicolumn{4}{|l|}{Link: \url{https://www.ifrs.org/issued-standards/list-of-standards/ias-19-employee-benefits/}} \\ -->
+
+<!-- \hline -->
+
+<!-- IAS 19 / ASC 715 & Regulatory (IFRS/FASB) &  -->
+
+<!-- \textbf{Discount Rate Selection:} \newline -->
+
+<!-- $$\text{PV} = \sum_{t=1}^{T} \frac{\text{Benefit}_t}{(1 + r)^t}$$ -->
+
+<!-- \textit{Where: } $r$ \textit{ = 8\% (matched to WACC)} &  -->
+
+<!-- \textbf{IMPLEMENTED} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{Why: Required for financial reporting under pension accounting standards. Why Implemented: 8\% discount rate is justified by corporate WACC. Impact: Directly affects present value of all liability projections. Code: fastrun\_Mar.R line 46} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{\textit{\textbf{5. CAS Bornhuetter-Ferguson: Reserve Adequacy}}} \\ -->
+
+<!-- \multicolumn{4}{|l|}{Link: \url{https://www.casact.org/sites/default/files/2021-02/01b-initial-expected-loss-ratio-working-party-paper.pdf}} \\ -->
+
+<!-- \hline -->
+
+<!-- CAS & Academic Actuarial &  -->
+
+<!-- \textbf{Reserve Estimation Method:} \newline -->
+
+<!-- $$\text{Ultimate Loss} = \text{Reported} \times \text{LDF} + \text{Expected} \times (1 - \% \text{ Reported})$$ -->
+
+<!-- \textit{LDF = Loss Development Factor from claims history} &  -->
+
+<!-- \textbf{ PARTIAL} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{Why: Industry standard for liability reserve adequacy checks. Why Partial: Using simplified liability projections based on mortality; full claims-based LDF method requires historical claims data. Next Step: Enhance with actual loss development triangles if claims data obtained. Code: fastrun\_Mar.R lines 810--832} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{\textit{\textbf{6. Zou et al. (2003): Probit Decision Model for Corporate Risk}}} \\ -->
+
+<!-- \multicolumn{4}{|l|}{Link: \url{https://doi.org/10.1111/1539-6975.00017}} \\ -->
+
+<!-- \hline -->
+
+<!-- Zou et al. & Academic (Journal) &  -->
+
+<!-- \textbf{Probit Regression Model:} $\Pr(\text{Establish Captive}) = \Phi(\beta_0 + \beta_1 \text{Size} + \beta_2 \text{Risk})$ \newline -->
+
+<!-- \textbf{Heckman Sample Selection Correction} for panel data bias &  -->
+
+<!-- \textbf{NOT YET} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{Why: Provides probability-based decision framework vs. deterministic rules. Why Not Yet: Requires panel regression and advanced econometrics; current deterministic rule approach already produces clear decision. Future: Could add sensitivity analysis with Probit-based probability ranges. Timeline: Phase 3 if needed} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{\textit{\textbf{7. ASOP 30: Actuarial Communication Standards}}} \\ -->
+
+<!-- \multicolumn{4}{|l|}{Link: \url{https://www.actuaries.org/sites/default/files/2019-05/asop030_163.pdf}} \\ -->
+
+<!-- \hline -->
+
+<!-- ASOP 30 & Professional Standard &  -->
+
+<!-- \textbf{Reserve Adequacy Ratio:} $\text{Reserves} / \text{Expected Losses} \geq 1.0$ \newline -->
+
+<!-- \textbf{Required Margin of Safety:} Typically 10--20\% above expected value &  -->
+
+<!-- \textbf{nOT YET} \\ -->
+
+<!-- \hline -->
+
+<!-- \multicolumn{4}{|l|}{Why: Professional standard requiring reserves to exceed expected losses with explicit margin. Why Not Yet: Currently validating reserve adequacy through stochastic modeling (20 scenarios); deterministic check feasible but lower priority. Next Step: Add automated check: \texttt{if (reserves / expected\_losses < 1.0) flag\_warning()} in code. Timeline: Phase 2 enhancement} \\ -->
+
+<!-- \hline -->
+
+<!-- \end{tabularx} -->
+
+<!-- \end{table} -->
+
+<!-- \subsection*{Implementation Notes} -->
+
+<!-- \begin{itemize} -->
+
+<!--     \item \textbf{Implemented :} Mercer rules, Milliman tax benefit, IAS 19 discount rate --- these are production-ready and directly support the ESTABLISH CAPTIVE decision. -->
+
+<!--     \item \textbf{Partially Implemented :} EIOPA and CAS methods are using simplified versions; full formulas can be added when more detailed input data becomes available. -->
+
+<!--     \item \textbf{Not Yet :} Zou et al. and ASOP 30 are lower priority because the current deterministic framework already produces a clear, defensible decision. These are enhancement candidates for Phase 3. -->
+
+<!-- \end{itemize} -->
+
+\section*{Two Rules from MSK }
+
+In January 2025, Memorial Sloan Kettering Cancer Center (MSK) became the
+first U.S. pension plan to receive Department of Labor approval to
+terminate its defined benefit plan via a captive insurer. I have found 2
+rules to apply to my model.
+
+\subsection*{Rule 1: The 10\% Annuity Pricing Discount}
+
+The commercial insurer needs to charge based on their profit margin,
+capital reserve, longevity risk buffer. But since the MSK captive as the
+sponsor, have more data, they say "we'll keep this risk ourselves
+through our captive," so they can ignore those charges and get around
+10% cheaper. (Mercer paper)
+
+Mathematically, this translates to:$$
+L_t^{\text{captive}} = (1 - \delta) \times L_t
+$$ where $\delta = 0.10$ represents the pricing discount. In the model,
+I use this to compute a new \`\`effective liability'' for the captive
+that's 10% lower than the full liability the sponsor would face in a
+run-on or traditional buyout scenario.
+
+<!-- When MSK went out and got bids for an annuity, they did a competitive -->
+
+<!-- process, some bids with the captive structure in place, some without. -->
+
+<!-- And the difference was roughly 10% cheaper when the risk went to the -->
+
+<!-- captive. That means instead of paying \$1.00 for every dollar of -->
+
+<!-- liability, MSK could cover it for about 90 cents. The DOL's filing -->
+
+<!-- documented this savings at around \$126 million for a plan with roughly -->
+
+<!-- \$1.3 billion in liabilities, which is a pretty clean 10% discount. -->
+
+<!-- Why the discount? A few reasons. The commercial insurers have -->
+
+<!-- shareholders who expect returns. They hold extra capital to satisfy -->
+
+<!-- regulators. They don't have the granular member-level data that MSK does -->
+
+<!-- about when people actually retire, take lump sums, or die. All of that -->
+
+<!-- builds into their pricing. But MSK, as the sponsor, knew their members -->
+
+<!-- inside and out. And because the sponsor is basically saying \`\`we'll -->
+
+<!-- keep this risk ourselves through our captive,'' the insurer can price -->
+
+<!-- more tightly — no huge conservatism buffer needed. This is exactly what -->
+
+<!-- the Mercer paper walks through: when a sponsor takes on the risk -->
+
+<!-- directly, the middleman discount disappears. -->
+
+<!-- Mathematically, this translates to: $$ -->
+
+<!-- L_t^{\text{captive}} = (1 - \delta) \times L_t -->
+
+<!-- $$ where $\delta = 0.10$ represents the pricing discount. In the model, -->
+
+<!-- I use this to compute a new \`\`effective liability'' for the captive -->
+
+<!-- that's 10% lower than the full liability the sponsor would face in a -->
+
+<!-- run-on or traditional buyout scenario. -->
+
+\subsection*{Rule 2: Fifty-Fifty Sharing with Participants}
+
+But DOL requirement was for the MSK to give at least half of this 10% to
+the members as s permanent increase in their pension benefit. i.e. 5%
+
+MSK chose to give everyone a universal 5.55% permanent increase in their
+monthly benefit, effective immediately
+
+The total saving from the discount is: $$
+\text{Total saving}_t = \delta \times L_t = 0.10 \times L_t
+$$
+
+Half goes to participants: $$
+\text{Participant benefit increase}_t = 0.50 \times \delta \times L_t = 0.05 \times L_t
+$$
+
+Half stays with the sponsor (as cost reduction): $$
+\text{Sponsor net saving}_t = 0.50 \times \delta \times L_t = 0.05 \times L_t
+$$
+
+So the sponsor's effective cost becomes: $$
+\text{Sponsor effective cost}_t = (1 - 0.50\delta) \times L_t = 0.95 \times L_t
+$$
+
+It's still cheaper than the full dollar, but you're giving away half the
+savings. The sponsors who get DOL approval have to be comfortable with
+that trade-off.
+
+<!-- But here's the catch — and this is pure DOL requirement — you can't keep -->
+
+<!-- all of that 10% savings yourself. The DOL made it a condition of MSK's -->
+
+<!-- exemption that at least half of the cost savings have to flow to the -->
+
+<!-- plan participants as a permanent increase in their pension benefits. -->
+
+<!-- This is actually a pretty clever policy move: it forces sponsors to -->
+
+<!-- share the upside with the people who took the risk of working there in -->
+
+<!-- the first place. -->
+
+<!-- In MSK's case, the deal saved about \$126 million in annuity costs. The -->
+
+<!-- DOL said: half of that gets given to participants as a pension boost. -->
+
+<!-- MSK chose to give everyone a universal 5.55% permanent increase in their -->
+
+<!-- monthly benefit, effective immediately. That's real money hitting -->
+
+<!-- retirees' bank accounts — about \$66 million of the \$126 million -->
+
+<!-- savings. The other half? That goes to MSK in the form of lower costs and -->
+
+<!-- access to the pension surplus. -->
+
+<!-- This means the sponsor's true effective cost — after sharing the savings -->
+
+<!-- — isn't actually the full 10% discount. It's more like 5%. From the -->
+
+<!-- sponsor's perspective: -->
+
+<!-- The total saving from the discount is: $$ -->
+
+<!-- \text{Total saving}_t = \delta \times L_t = 0.10 \times L_t -->
+
+<!-- $$ -->
+
+<!-- Half goes to participants: $$ -->
+
+<!-- \text{Participant benefit increase}_t = 0.50 \times \delta \times L_t = 0.05 \times L_t -->
+
+<!-- $$ -->
+
+<!-- Half stays with the sponsor (as cost reduction): $$ -->
+
+<!-- \text{Sponsor net saving}_t = 0.50 \times \delta \times L_t = 0.05 \times L_t -->
+
+<!-- $$ -->
+
+<!-- So the sponsor's effective cost becomes: $$ -->
+
+<!-- \text{Sponsor effective cost}_t = (1 - 0.50\delta) \times L_t = 0.95 \times L_t -->
+
+<!-- $$ -->
+
+<!-- It's still cheaper than the full dollar, but you're giving away half the -->
+
+<!-- savings. The sponsors who get DOL approval have to be comfortable with -->
+
+<!-- that trade-off. -->
+
+<!-- \subsection*{Why This Matters for the Model} -->
+
+<!-- Both of these rules are fundamental to making a captive comparison -->
+
+<!-- realistic. Without Rule 1, you're not capturing the actual cost -->
+
+<!-- advantage of using a captive. Without Rule 2, you're overestimating how -->
+
+<!-- much money stays with the sponsor — and the DOL will never let you keep -->
+
+<!-- it anyway. So when I updated my code to use adjusted liabilities -->
+
+<!-- ($\texttt{tlia\_cap\_adj}$), I was essentially saying: \`\`Let's model -->
+
+<!-- the world as it actually exists, not as sponsors might hope it would -->
+
+<!-- be.'' That's where the MSK template becomes invaluable — it's a real -->
+
+<!-- precedent, not speculation. -->
+
+\section*{Using Utility Functions to Compare Captive vs Run-On}
+
+So far I've looked at this problem through the lens of sponsor cash
+flows and net present value. But now I have found another approach,
+utility function that lets us score outcomes based on what we care about
+not just the average."loss aversion"
+
+<!-- But NPV only tells half the story, especially for a pension fund. It -->
+
+<!-- answers the question: \`\`How much money does the sponsor make?'' But -->
+
+<!-- what about risk? What if one strategy keeps the funding ratio stable at -->
+
+<!-- 95% for ten years, while the other swings wildly between 85% and 120%? -->
+
+<!-- Both might have the same average NPV, but the sponsor would probably -->
+
+<!-- prefer the stable path. That's where a utility function comes in. -->
+
+<!-- A utility function lets you score outcomes based on what you actually -->
+
+<!-- care about, not just the average. Warren's work from the Financial -->
+
+<!-- Analysts Journal shows that pension sponsors aren't neutral about risk -->
+
+<!-- in the way modern portfolio theory assumes. They're not equally bothered -->
+
+<!-- by gains and losses. In fact, they hate losses much more than they enjoy -->
+
+<!-- equivalent gains — what behavioral finance calls loss aversion. -->
+
+<!-- For a defined benefit fund, the key metric is the funding ratio: assets -->
+
+<!-- divided by liabilities. A funding ratio of 1.00 means fully funded. -->
+
+<!-- Above that, you're in surplus. Below that, you're underfunded. A -->
+
+<!-- sponsor's utility function needs to reflect: \`\`How happy am I with -->
+
+<!-- this outcome?'' -->
+
+\subsection*{The Utility Function Structure}
+
+The utility function is based on research by Blake, Wright, and Zhang
+(who studied pension fund behavior). 
+
+The reference point is 1.00 (fully funded). Everything else is measured
+relative to that point. The function has two pieces: one for surpluses
+and one for deficits.
+
+The exponent 0.44 means utility grows, but slowly. A 10% surplus (FR =
+1.10) gives utility of about 0.044. A 40% surplus gives utility of about
+0.17. Gains are nice, but they have diminishing appeal. After you're
+fully funded, more surplus is good but not as good as your first dollar
+of surplus.
+
+Second term is now about the loss aversion. The $4.5$ multiplier means losses
+are felt 4.5 times harder than equivalent gains. A 10% deficit (FR =
+0.90) gives utility of about $-0.45$ — which is ten times worse than the
+0.044 we would get from a 10% surplus.
+$$U =
+\begin{cases}
+\left(\dfrac{FR_t}{1.00}\right)^{0.44} - 1, & \text{if } FR_t \geq 1 \quad (\text{surplus}) \\[10pt]
+4.5\left[\left(\dfrac{FR_t}{1.00}\right)^{0.88} - 1\right], & \text{if } FR_t < 1 \quad (\text{deficit})
+\end{cases} $$
+
+\begin{itemize}
+\item If the funding ratio is above $100\%$, the utility is positive but relatively small (gains matter less).
+\item If the funding ratio is below $100\%$, the utility is negative and penalised $4.5$ times more severely.
+\item A surplus of $10\%$ gives utility $\approx +0.044$.
+\item A deficit of $10\%$ gives utility $\approx -0.45$, which is about ten times worse.
+\end{itemize}
+
+
+<!-- This asymmetry makes sense: a sponsor can probably handle a temporary -->
+<!-- underfunding if they know it's a one-off. But persistent deficits are -->
+<!-- expensive (sponsor has to inject capital), risky (what if returns stay -->
+<!-- bad?), and look bad to the board and regulators. -->
+NPV and utility can give different answers. A strategy might maximize sponsor cash flows (win on NPV) but leave the plan deeply underfunded for years (lose on utility). 
+
+\subsection*{Time Horizons Matter}
+
+I (tried to) evaluate the utility function at three specific time
+points: Year 3, Year 10, and Year 40. I also compute an average utility
+across all 75 years in all scenarios.
+
+<!-- if your strategy blows up in the first few years, you'll know fast. Year -->
+
+<!-- 10 is the medium term, when you should have a sense of whether the -->
+
+<!-- strategy is working. Year 40 is the long tail — when most obligations -->
+
+<!-- are paid off, and you're managing the residual risk. -->
+
+<!-- I also compute an average utility across all 75 years in all scenarios. -->
+
+<!-- This gives the overall expected utility — the weighted average of what -->
+
+<!-- you'd experience over the entire life of the plan. -->
+
+
+
+<!-- The utility function lets me check: does the captive approach actually make the -->
+<!-- sponsor feel better off, not just financially, but in terms of funding -->
+<!-- security and stability? -->
+
+<!-- The comparison produces a table with four rows — Year 3, Year 10, Year -->
+<!-- 40, and Average — and three columns: expected utility for the captive, -->
+<!-- expected utility for run-on, and which strategy wins. This is where the -->
+<!-- real decision lives: captive or run-on? And by how much? -->
+
+<!-- Warren's framework shows that different investor types prefer different -->
+<!-- things. A sponsor in deep deficit might accept high equity risk just to -->
+<!-- get back to fully funded. A sponsor in large surplus might prefer -->
+<!-- conservative investing to lock in gains. The utility function captures -->
+<!-- this logic and lets me compare strategies on the sponsors' actual -->
+<!-- values, not just some external metric like mean-variance. -->
+
+
+
+The funding ratio is evaluated at Year 3, rather than using a long-term
+net present value (NPV). This reflects the assumption that the sponsor
+can tolerate short-term deficits but not those that persist beyond three
+years.
+
+\begin{table}[h!]
+\centering
+\caption{Optimal Equity Weight vs Initial Funding Ratio (Exhibit 3, p. 57)}
+\begin{tabular}{|c|c|c|}
+\hline
+\textbf{Initial Funding Ratio} & \textbf{Description} & \textbf{Optimal Risky assets weight} \\
+\hline
+70\%  & Deep deficit        & 100\% \\
+90\%  & Near funded         & 52\%  \\
+100\% & Fully funded        & 16\%  \\
+120\% & Surplus             & 51\%  \\
+140\% & Large surplus       & 83\%  \\
+\hline
+\end{tabular}
+\end{table}
+
+\newpage
+
+
+\section*{RBC notes from Eling and Holzmuller (2008) paper}
+
+\subsection*{What is RBC?}
+
+RBC = Risk-Based Capital. Basically the minimum amount of money the
+captive needs to hold. Like a safety buffer in case bad things happen
+(people live longer than expected, market crashes, etc). So the captive
+can still pay pension benefits even when stuff goes wrong like the emergency fund for an insurance company.
+
+
+$$\text{RBC} = 0.5 \times \sqrt{R_1^2 + R_2^2 + R_3^2 + R_4^2 + R_5^2}$$
+
+So we have 5 risk factors. Square each one. Add them up. Take the
+square root. Multiply by 0.5. That's the minimum capital we need.
+
+\subsection*{The 5 risk factors}
+
+R1 = investment risk. What if bonds default or stock market crashes?
+
+R2 = other investments. Real estate, mortgages, stuff like that.
+
+R3 = counterparty risk. What if the other company we deal with goes
+bankrupt?
+
+R4 = reserve risk. What if claims are bigger than we expected?
+
+R5 = premium risk. What if next year we don't have enough money coming
+in?
+
+
+\subsection*{Available capital}
+
+The money we actually have to use:
+
+$$\text{Available Capital} = \text{Statutory Capital} + \text{Surplus}$$
+
+So if the law says minimum 50M and we have 80M, then 80M is what we
+can use. 30M is the surplus
+
+\subsection*{Capital ratio}
+
+$$\text{Ratio} = \frac{\text{Available Capital}}{\text{RBC Required}}$$
+
+If this ratio is 180% it means you have 1.8 times the minimum capital
+needed.
+
+\subsection*{Intervention levels --- when regulator steps in}
+
+Over 200%: Good. No action needed.
+
+150-200%: You have to file a report. 
+
+100-150%: Regulator wants an action plan. This is bad.
+
+70-100%: Regulator takes control. Really bad.
+
+Under 70%: Company gets shut down.
+
+I think its best for the model to try to keep it above 150% so the regulator doesn't bother.
+
+<!-- \subsection*{Example} -->
+
+<!-- Say my captive's RBC calculation is: -->
+
+<!-- RBC Required = 100M -->
+
+<!-- Available Capital = 180M -->
+
+<!-- Ratio = 180/100 = 1.80 = 180% -->
+
+<!-- So I'm in the 150-200% zone. That's okay. Not great but not bad. -->
+
+For the model I need to:
+
+1.  Calculate R1 through R5 each year based on my captive's risks
+2.  Run the RBC formula each year
+3.  Track available capital
+4.  Calculate the ratio each year
+5.  Flag if it drops below 150% (means I need to do something)
+
+
+------------------------------------------------------------------------
+
+\newpage
+
+\section*{Harrington 2015 notes --- Captive structures and costs}
+
+\subsection*{Three main ways to structure a captive}
+
+When you set up a captive you have three options for how to transfer the
+pension liability:
+
+\textbf{Option 1: Coinsurance}
+
+The sponsor (pension plan) keeps some of the risk. The captive takes
+some. You split it 80/20, 70/30, whatever makes sense.
+
+Cost: Fronting insurer charges a fee. Usually 0.5% to 1.5% of the
+premiums you're paying. So if premiums are 100M, you pay the fronting
+insurer 0.5M to 1.5M.
+
+Advantage: You can keep some control. If things go better than expected
+you get the upside.
+
+\textbf{Option 2: Modified Coinsurance (Modco)}
+
+Similar to coinsurance but the sponsor gets to keep some of the cash
+flow rights. The captive holds the reserves.
+
+Cost: Fronting fee plus maybe an interest margin. A bit more complex.
+
+Advantage: Sponsor has better cash flow management.
+
+\textbf{Option 3: Funds Withheld}
+
+The reinsurer (fronting insurer) holds the reserves. Captive gets a
+return on those reserves.
+
+Cost: Usually lowest fronting fee but the insurer takes an interest
+margin on the reserves.
+
+Advantage: Simplest administratively.
+
+For the pension captive decision, we need to pick one. 
+Coinsurance imost common for pension deals.
+
+\subsection*{Reserve requirements}
+
+When we use a captive, there are 2
+reserve levels we need to understand:
+
+\textbf{XXX Reserves (Conservative)}
+
+These are the statutory reserves. The amount regulators say you must
+hold. They're calculated conservatively. like worst-case scenario
+built in.
+
+For life insurance this is formula-based. For pension liabilities it's
+more judgment-based.
+But the idea is the same: hold enough to cover the liability even if bad things happen.
+
+\textbf{Economic Reserves (Best Estimate)}
+
+This is the realistic amount. we use our best estimates of mortality,
+interest rates, inflation. No big safety buffer.
+
+Usually Economic Reserves are lower than XXX.
+
+The gap between XXX and Economic is our margin of safety.
+
+In practice: XXX might be 1000M. Economic might be 850M. The 150M gap is
+the conservative cushion the regulator requires.
+
+\subsection*{Who checks the reserves?}
+
+The ceding insurer's regulator (in the US, usually the state insurance
+regulator) has to approve the whole captive deal. They:
+
+1.  Review the actuarial analysis of the transaction
+2.  Check that reserves are adequate
+3.  Make sure the captive's finances are strong enough
+4.  Approve the reinsurance agreement
+
+
+\subsection*{What rating agencies care about}
+
+A.M. Best and other rating agencies evaluate captive reinsurance deals.
+They look at:
+
+Does the captive increase the parent company's financial strength? Or
+add risk?
+
+For life insurance companies using captives, the data shows that
+captives with proper regulatory approval and strong backing generally
+get high ratings (A or A+ from A.M. Best).
+
+The rating depends on: - Is the ceding insurer solvent and strong? - Are
+the reserves adequate? - Is there parental support/guarantee? - Is the
+captive regulated properly?
+
+Companies with captives that are backed by strong sponsors usually get
+better ratings than companies without captives. But only if the whole
+structure is solid.
+
+\subsection*{Regulatory approval process}
+
+Before you can use a captive:
+
+1.  The ceding insurer proposes the captive arrangement
+2.  Regulator of the ceding insurer reviews it
+3.  Regulator of the captive (Vermont, Delaware, etc.) reviews it
+4.  Both regulators have to approve
+5.  Then you can book the reserve credits and use the captive
+
+The process can take months. You need actuarial analysis, financial
+projections, guarantees from the parent, everything documented.
+
+If either regulator says no, the deal doesn't happen.
+
+\subsection*{The regulatory/financial balancing act}
+
+Regulators face a tension: they want to let insurers use captives to
+manage costs (good for pricing, good for consumers). But they also don't
+want insurers to game the system and hold inadequate reserves (bad for
+solvency).
+
+The Harrington paper discusses this debate. Some regulators are strict.
+Some are more relaxed. The NAIC (U.S. regulators as a group) have been
+tightening rules over time because of concerns about reserve inadequacy
+in certain captive structures.
+
+For your pension captive, this means: you can use it but you have to be
+transparent about the structure and reserves. You can't hide stuff.
+
+\subsection*{What this means for my model}
+
+From Harrington, I need to add:
+
+1.  Choose a captive structure (coinsurance, modco, or funds withheld)
+    and apply that to the model
+2.  Add explicit fronting insurer fees (0.5-1.5% of premiums) as an
+    annual cost
+3.  Track reserve adequacy: make sure XXX reserves are held, plus some
+    buffer
+    
+    
+Also I think it's good to know :
+- how to build in the regulatory approval process as a realistic constraint
+- that rating agencies will evaluate the arrangement
+- that the captive needs parental support/guarantee from the sponsor
+
+
